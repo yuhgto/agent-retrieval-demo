@@ -11,7 +11,7 @@ import { AgentChat, type AgentChatHandle, type AgentMode } from "@/components/Ag
 const SAMPLE_QUERIES = [
   "List movies by Christopher Nolan",
   "What movie has the imdb ID 114709?",
-  "Recommend some drama movies from 1970-1980",
+  "Recommend some drama movies from 1975-1980",
 ]
 
 interface AgentPageProps {
