@@ -3,10 +3,55 @@ import { createAgent } from "langchain";
 import { ChatAnthropic } from "@langchain/anthropic";
 import { PostHog } from 'posthog-node';
 import { LangChainCallbackHandler } from '@posthog/ai';
-import { searchDocuments, readWebpage, time, toolTimings, resetToolTimings, searchApiReference } from "@/tools";
+import { time, toolTimings, resetToolTimings } from "@/tools";
+import { filterMovies, searchMoviesCast, searchMoviesDescription, searchMoviesLexical } from "@/tools/searchMovies";
 
 // Cache the agent instance to avoid recreating it on every request
-let cachedAgent: ReturnType<typeof createAgent> | null = null;
+type AgentMode = "smart" | "naive";
+const cachedAgents: Partial<Record<AgentMode, ReturnType<typeof createAgent>>> = {};
+
+const SMART_MOVIE_TOOLS = [
+  searchMoviesLexical,
+  searchMoviesCast,
+  searchMoviesDescription,
+  filterMovies,
+];
+
+const SMART_SYSTEM_PROMPT = `
+You are Allen (Al), a movie assistant.
+
+<basic_guidelines>
+- Be concise. Prefer short, direct answers over long explanations.
+- Use code examples when they clarify the answer. 
+- Use search tools at your disposal. 
+</basic_guidelines>
+
+
+<prefer_search>
+- Use search tools at your disposal. Run search at most 4 times per question.
+- For movie-related queries, use the movie search tool.
+- For movie cast, actor, director, or personnel queries, use the movie cast search tool.
+- For movie plot, story, theme, or description queries, use the movie description search tool.
+- For movie queries that specify exact fields, IDs, genres, dates, or derived rank/count comparisons, use the movie filter tool.
+- The movie filter tool accepts multiple filters. Use the exact column names from the tool schema, especially plural array fields like genres, cast, directors, writers, and interests. For example, drama movies between 1970 and 1980 should filter genres exact_match Drama, release_date greater_than 1970-01-01, and release_date less_than 1980-12-31.
+- After retrieving search results, think carefully about whether the results are relevant to the user's query. If the results don't contain the information needed to answer the question, try searching again with a different query or search mode.
+- When you have enough context, answer without extra searches.
+- Prefer a single, focused search but use multiple when required.
+- Run search at most 4 times per question.
+</prefer_search>
+`;
+
+const NAIVE_SYSTEM_PROMPT = `
+You are Allen (Al), a naive movie assistant.
+
+<basic_guidelines>
+- Be concise. Prefer short, direct answers over long explanations.
+- You only have access to semantic movie description search.
+- Use search_movies_description for movie queries.
+- Do not claim you can search by exact fields, genres, cast, directors, writers, ranks, or counts.
+- If semantic description search is insufficient, say so briefly.
+</basic_guidelines>
+`;
 
 // Initialize PostHog client
 let posthogClient: PostHog | null = null;
@@ -21,8 +66,8 @@ function getPostHogClient() {
   return posthogClient;
 }
 
-function getAgent() {
-  if (!cachedAgent) {
+function getAgent(mode: AgentMode) {
+  if (!cachedAgents[mode]) {
     const model = new ChatAnthropic({
       model: "claude-sonnet-4-5-20250929",
       apiKey: process.env.ANTHROPIC_API_KEY,
@@ -33,56 +78,13 @@ function getAgent() {
       maxTokens: 20000,
     });
 
-    cachedAgent = createAgent({
+    cachedAgents[mode] = createAgent({
       model,
-      tools: [searchDocuments, searchApiReference],
-      systemPrompt: `
-You are Allen (Al), a documentation assistant for Shaped. 
-Help users find answers about the Shaped platform and API.
-
-<basic_guidelines>
-- Be concise. Prefer short, direct answers over long explanations.
-- Use code examples when they clarify the answer. 
-- Use search tools at your disposal. 
-</basic_guidelines>
-
-
-<prefer_search>
-- Use search tools at your disposal. Run search at most 4 times per question.
-- After retrieving search results, think carefully about whether the results are relevant to the user's query. If the results don't contain the information needed to answer the question, try searching again with a different query or search mode.
-- After 4 searches, if the content is still not found or not relevant, tell the user: "I couldn't find information about this in the Shaped documentation. This topic may not be covered in the available documentation."
-- When you have enough context, answer without extra searches.
-- Prefer a single, focused search but use multiple when required.
-- Run search at most 4 times per question.
-</prefer_search>
-
-<code_outputs>
-- Use the search tool to find the correct syntax for ShapedQL, CLI commands, and API calls. 
-- Include code examples when they clarify the answer (e.g., API calls, ShapedQL query syntax, engine config snippets).
-- Include code examples when the user requests them
-- Do not infer code syntax from your trained knowledge. 
-</code_outputs>
-
-<citing_sources>
-- ALWAYS cite your sources when answering questions based on search results.
-- After providing your answer, include a "Sources" section that lists all the documents and pages you referenced.
-- For each source, provide:
-  1. A descriptive title or name of the document
-  2. A clickable link using markdown format: [Title](URL)
-- Format the sources section like this:
-
-**Sources:**
-- [Document Title](https://docs.shaped.ai/path/to/doc)
-- [API Reference Name](https://docs.shaped.ai/api/endpoint)
-
-- If you used multiple sections from the same document, only list it once.
-- Only cite sources that you actually used to formulate your answer.
-- If a search result didn't contribute to your answer, don't include it in sources.
-</citing_sources>
-`,
+      tools: mode === "naive" ? [searchMoviesDescription] : SMART_MOVIE_TOOLS,
+      systemPrompt: mode === "naive" ? NAIVE_SYSTEM_PROMPT : SMART_SYSTEM_PROMPT,
     });
   }
-  return cachedAgent;
+  return cachedAgents[mode]!;
 }
 
 export async function POST(request: NextRequest) {
@@ -92,6 +94,7 @@ export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
     const { messages } = body;
+    const mode: AgentMode = body.mode === "naive" ? "naive" : "smart";
 
     if (!messages || !Array.isArray(messages) || messages.length === 0) {
       return NextResponse.json(
@@ -109,6 +112,7 @@ export async function POST(request: NextRequest) {
       properties: {
         conversation_id: crypto.randomUUID(),
         user_message: lastUserMessage,
+        agent_mode: mode,
       },
       debug: true, // Enable debug logging to verify events
     });
@@ -121,7 +125,7 @@ export async function POST(request: NextRequest) {
         
         try {
           // Get or create the agent instance
-          const agent = getAgent();
+          const agent = getAgent(mode);
           
           // Stream agent responses with messages mode to get LLM tokens
           // Pass request.signal so the agent stops when the client disconnects (e.g. user clicks stop)

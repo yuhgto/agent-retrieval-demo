@@ -19,6 +19,13 @@ type MessageType =
   | { type: "tool_result"; toolName: string; content: string; status: string }
   | { type: "thinking"; content: string; duration?: number }
 
+const MOVIE_TOOL_NAMES = new Set([
+  "search_movies",
+  "search_movies_cast",
+  "search_movies_description",
+  "filter_movies",
+])
+
 interface ChatMessage {
   id: string
   message: MessageType
@@ -28,7 +35,10 @@ export interface AgentChatHandle {
   submitQuery: (query: string) => void
 }
 
+export type AgentMode = "smart" | "naive"
+
 interface AgentChatProps {
+  mode?: AgentMode
   onEmptyStateChange?: (isEmpty: boolean) => void
 }
 
@@ -149,7 +159,92 @@ function renderMessageContent(content: string): React.ReactNode {
   return elements
 }
 
-export const AgentChat = React.forwardRef<AgentChatHandle, AgentChatProps>(function AgentChat({ onEmptyStateChange }, ref) {
+function formatList(value: unknown): string | null {
+  if (Array.isArray(value)) {
+    const items = value.filter(Boolean).map(String)
+    return items.length ? items.join(", ") : null
+  }
+
+  if (typeof value === "string" && value.trim()) {
+    return value
+  }
+
+  return null
+}
+
+type ToolSearchResult = {
+  title?: unknown
+  content?: unknown
+  url?: unknown
+  id?: unknown
+  metadata?: {
+    title?: unknown
+    name?: unknown
+    movie_title?: unknown
+    content?: unknown
+    description?: unknown
+    imdb_url_new?: unknown
+    release_date?: unknown
+    genres?: unknown
+    cast?: unknown
+    directors?: unknown
+  }
+}
+
+function asToolSearchResult(result: unknown): ToolSearchResult {
+  return result && typeof result === "object" ? result as ToolSearchResult : {}
+}
+
+function formatScalar(value: unknown): string | null {
+  if (typeof value === "string" && value.trim()) {
+    return value
+  }
+
+  if (typeof value === "number") {
+    return String(value)
+  }
+
+  return null
+}
+
+function getResultTitle(result: unknown): string {
+  const item = asToolSearchResult(result)
+  return (
+    formatScalar(item.title) ||
+    formatScalar(item.metadata?.movie_title) ||
+    formatScalar(item.metadata?.name) ||
+    formatScalar(item.metadata?.title) ||
+    formatScalar(item.id) ||
+    "Untitled result"
+  )
+}
+
+function getResultDescription(result: unknown): string | null {
+  const item = asToolSearchResult(result)
+  return (
+    formatScalar(item.content) ||
+    formatScalar(item.metadata?.description) ||
+    formatScalar(item.metadata?.content) ||
+    null
+  )
+}
+
+function getResultUrl(result: unknown): string | null {
+  const item = asToolSearchResult(result)
+  return formatScalar(item.url) || formatScalar(item.metadata?.imdb_url_new) || null
+}
+
+function getResultMetadata(result: unknown): string[] {
+  const metadata = asToolSearchResult(result).metadata || {}
+  return [
+    metadata.release_date,
+    formatList(metadata.genres),
+    formatList(metadata.cast),
+    formatList(metadata.directors),
+  ].filter(Boolean).map(String)
+}
+
+export const AgentChat = React.forwardRef<AgentChatHandle, AgentChatProps>(function AgentChat({ mode = "smart", onEmptyStateChange }, ref) {
   const { theme } = useTheme()
   const [messages, setMessages] = React.useState<ChatMessage[]>([])
   const [input, setInput] = React.useState("")
@@ -254,7 +349,7 @@ export const AgentChat = React.forwardRef<AgentChatHandle, AgentChatProps>(funct
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ messages: apiMessages }),
+        body: JSON.stringify({ messages: apiMessages, mode }),
         signal: abortController.signal,
       })
 
@@ -644,7 +739,7 @@ export const AgentChat = React.forwardRef<AgentChatHandle, AgentChatProps>(funct
       userAbortedRef.current = false
       setIsLoading(false)
     }
-  }, [isLoading])
+  }, [isLoading, messages, mode])
 
   const handleSubmit = React.useCallback((e: React.FormEvent) => {
     e.preventDefault()
@@ -765,6 +860,7 @@ export const AgentChat = React.forwardRef<AgentChatHandle, AgentChatProps>(funct
             const isSearch = message.toolName === "search_documents"
             const isReadWebpage = message.toolName === "read_webpage"
             const isSearchApiReference = message.toolName === "search_api_reference"
+            const isMovieSearch = MOVIE_TOOL_NAMES.has(message.toolName)
             
             // Try to parse tool args (they might be a JSON string or object)
             let parsedArgs: any = null
@@ -781,6 +877,7 @@ export const AgentChat = React.forwardRef<AgentChatHandle, AgentChatProps>(funct
             
             const headerLabel = isSearch ? "Searching developer docs" 
               : isSearchApiReference ? "Searching API reference" 
+              : isMovieSearch ? "Searching movies"
               : isReadWebpage ? "Reading webpage" 
               : `Calling ${message.toolName}`
             return (
@@ -815,6 +912,7 @@ export const AgentChat = React.forwardRef<AgentChatHandle, AgentChatProps>(funct
             const isSearch = message.toolName === "search_documents"
             const isSearchApiReference = message.toolName === "search_api_reference"
             const isReadWebpage = message.toolName === "read_webpage"
+            const isMovieSearch = MOVIE_TOOL_NAMES.has(message.toolName)
             
             // Try to parse the content to check for errors or search results
             let parsedResults = null
@@ -846,6 +944,7 @@ export const AgentChat = React.forwardRef<AgentChatHandle, AgentChatProps>(funct
             const headerLabel = hasError 
               ? "Error" 
               : (isSearch || isSearchApiReference) ? "Search results" 
+              : isMovieSearch ? "Movie results"
               : isReadWebpage ? "Webpage content" 
               : `${message.toolName} result`
             
@@ -894,22 +993,36 @@ export const AgentChat = React.forwardRef<AgentChatHandle, AgentChatProps>(funct
                         </div>
                       ) : (parsedResults && Array.isArray(parsedResults)) ? (
                         <div className="space-y-2 mt-2 pl-6">
-                          {parsedResults.map((result: any, idx: number) => (
-                            <div key={idx} className="text-xs bg-muted p-2 rounded">
-                              <div className="font-semibold text-foreground mb-1">{result.title}</div>
-                              <div className="text-muted-foreground line-clamp-2">{result.content}</div>
-                              {result.url && (
-                                <a 
-                                  href={result.url} 
-                                  target="_blank" 
-                                  rel="noopener noreferrer"
-                                  className="text-primary hover:underline text-xs mt-1 block truncate"
-                                >
-                                  {result.url}
-                                </a>
-                              )}
-                            </div>
-                          ))}
+                          {parsedResults.map((result: unknown, idx: number) => {
+                            const title = getResultTitle(result)
+                            const description = getResultDescription(result)
+                            const url = getResultUrl(result)
+                            const metadata = getResultMetadata(result)
+
+                            return (
+                              <div key={idx} className="text-xs bg-muted p-2 rounded">
+                                <div className="font-semibold text-foreground mb-1">{title}</div>
+                                {metadata.length > 0 && (
+                                  <div className="text-muted-foreground/80 line-clamp-2 mb-1">
+                                    {metadata.join(" | ")}
+                                  </div>
+                                )}
+                                {description && (
+                                  <div className="text-muted-foreground line-clamp-2">{description}</div>
+                                )}
+                                {url && (
+                                  <a 
+                                    href={url} 
+                                    target="_blank" 
+                                    rel="noopener noreferrer"
+                                    className="text-primary hover:underline text-xs mt-1 block truncate"
+                                  >
+                                    {url}
+                                  </a>
+                                )}
+                              </div>
+                            )
+                          })}
                         </div>
                       ) : (
                         <div className="text-xs text-muted-foreground mt-2 pl-6 max-h-32 overflow-y-auto">
